@@ -866,7 +866,9 @@ async def estimate(
     from app import estimate_wall_clock_s, format_duration
 
     steps = max(1, min(50, int(steps)))
-    warm = (_state.get("device_mode") in ("full", "staged")) and bool(_state.get("worker_ready"))
+    warm = (_state.get("device_mode") in ("full", "staged", "offload")) and bool(
+        _state.get("worker_ready")
+    )
     wall = estimate_wall_clock_s(
         width=width,
         height=height,
@@ -883,6 +885,8 @@ async def estimate(
         note = " · full can page Shared GPU mem on 16GB (slow)"
     elif mode == "staged":
         note = " · resident DiT (recommended on 16GB)"
+    elif mode == "offload":
+        note = " · CPU offload (torchao-safe)"
     elif not warm:
         note = " · first load may take several minutes"
     if _state.get("compiled"):
@@ -966,7 +970,7 @@ async def generate(
     guidance = float(guidance)
     has_ref = bool(filenames) or (not do_clear and _state.get("has_context"))
     warm = (
-        (_state.get("device_mode") in ("full", "staged"))
+        (_state.get("device_mode") in ("full", "staged", "offload"))
         and bool(_state.get("worker_ready"))
         and (_state.get("active_model") == model_id)
     )
@@ -1053,18 +1057,24 @@ async def generate(
 
 @app.get("/api/docs")
 async def api_docs():
+    from app import MODELS, list_models
+
     base = f"http://127.0.0.1:{PORT}"
     return {
         "title": "justimagine HTTP API",
         "base_url": base,
-        "model": "FLUX.2 klein 4B (bf16) or Qwen Image 2.1 Turbo (int8) — pick via /api/models",
+        "models": list_models(_state.get("active_model") or _state.get("default_model")),
+        "default_model": _state.get("default_model") or "flux-klein",
+        "active_model": _state.get("active_model") or _state.get("default_model"),
         "async": True,
         "persistence": "SQLite justimagine.db — chats + messages survive restarts",
         "note": (
             "POST /api/generate queues a job and returns immediately. "
             "Poll GET /api/status until busy is false, then read messages[].preview "
             "or download /outputs/<name>.png. "
-            "Follow-ups reuse the last result as edit context; POST /api/new_chat for a fresh thread."
+            "Pass model=flux-klein|qwen-turbo on generate, or set the default via "
+            "POST /api/models/default. Follow-ups reuse the last result as edit context; "
+            "POST /api/new_chat for a fresh thread."
         ),
         "ui_presets": {
             "aspect": {
@@ -1075,30 +1085,64 @@ async def api_docs():
                 "16:9": [1344, 768],
             },
             "quality": {
-                "low": {"steps": 4, "guidance": 1.0, "note": "fastest"},
-                "medium": {"steps": 8, "guidance": 1.0, "note": "balanced"},
-                "high": {"steps": 16, "guidance": 1.5, "note": "best · slower"},
+                "flux-klein": {
+                    "low": {"steps": 4, "guidance": 1.0, "note": "fastest"},
+                    "medium": {"steps": 8, "guidance": 1.0, "note": "balanced"},
+                    "high": {"steps": 16, "guidance": 1.5, "note": "best · slower"},
+                },
+                "qwen-turbo": {
+                    "low": {"steps": 8, "guidance": 1.0, "note": "Turbo 8-step schedule"},
+                    "medium": {"steps": 8, "guidance": 1.0, "note": "Turbo 8-step schedule"},
+                    "high": {"steps": 8, "guidance": 1.0, "note": "Turbo 8-step schedule · CFG≈1"},
+                },
             },
         },
         "endpoints": [
+            {
+                "method": "GET",
+                "path": "/api/models",
+                "description": (
+                    "List installed engines with id, label, color, quant, ready, "
+                    "license_note, aspect/quality maps, plus default_model and active_model."
+                ),
+                "curl": f"curl -s {base}/api/models",
+            },
+            {
+                "method": "POST",
+                "path": "/api/models/default",
+                "content_type": "multipart/form-data",
+                "fields": {
+                    "model": "flux-klein | qwen-turbo (must be downloaded / ready)",
+                },
+                "description": (
+                    "Persist the default model. If the worker is idle, queues a switch "
+                    "(unloads the other engine — 16GB cannot hold both)."
+                ),
+                "curl": (
+                    f'curl -s -X POST {base}/api/models/default '
+                    f'-F "model=qwen-turbo"'
+                ),
+            },
             {
                 "method": "POST",
                 "path": "/api/generate",
                 "content_type": "multipart/form-data",
                 "fields": {
                     "prompt": "string, required",
+                    "model": "flux-klein | qwen-turbo · optional, falls back to default_model",
                     "image": "file, optional single reference (back-compat)",
                     "images": "file[], optional multi-reference PNGs/JPGs",
                     "clear_context": "0|1 — optional; UI uses /api/new_chat instead",
                     "width": "int, default 1024 (snapped to ×16)",
                     "height": "int, default 1024",
                     "seed": "int, optional",
-                    "steps": "int 1–50 · quality Low=4 Med=8 High=16",
-                    "guidance": "float · Low/Med=1.0 High=1.5",
+                    "steps": "int 1–50 · FLUX Low=4 Med=8 High=16 · Qwen Turbo uses 8-step schedule",
+                    "guidance": "float · FLUX Low/Med=1.0 High=1.5 · Qwen Turbo stays CFG≈1",
                 },
                 "response": {
                     "ok": True,
                     "job_id": "uuid",
+                    "model": "flux-klein",
                     "queue_len": 1,
                     "eta_mid_s": 14,
                     "gen_eta_mid": "14s",
@@ -1107,6 +1151,7 @@ async def api_docs():
                 "curl": (
                     f'curl -s -X POST {base}/api/generate '
                     f'-F "prompt=a red bicycle leaning on a brick wall" '
+                    f'-F "model=flux-klein" '
                     f'-F "width=1024" -F "height=1024" '
                     f'-F "seed=42" -F "steps=8" -F "guidance=1.0"'
                 ),
@@ -1118,6 +1163,7 @@ async def api_docs():
                 "curl": (
                     f'curl -s -X POST {base}/api/generate '
                     f'-F "prompt=combine these into one portrait" '
+                    f'-F "model=qwen-turbo" '
                     f'-F "images=@/path/to/face.png" '
                     f'-F "images=@/path/to/outfit.png" '
                     f'-F "width=1024" -F "height=1024" '
@@ -1128,8 +1174,8 @@ async def api_docs():
                 "method": "GET",
                 "path": "/api/status",
                 "description": (
-                    "Live job state, ETA, timing, VRAM, active chat_id, "
-                    "chat_count, and messages for the current chat."
+                    "Live job state, ETA, timing, VRAM, default_model, active_model, "
+                    "device_mode, quant, active chat_id, chat_count, and messages."
                 ),
                 "curl": f"curl -s {base}/api/status",
             },
@@ -1191,9 +1237,10 @@ async def api_docs():
                 "curl": f"curl -o out.png {base}/outputs/YYYYMMDD_HHMMSS.png",
             },
         ],
+        "model_ids": list(MODELS),
         "poll_example_powershell": (
             "$r = curl.exe -s -X POST http://127.0.0.1:7861/api/generate "
-            "-F \"prompt=a blue cup\" -F \"width=1024\" "
+            "-F \"prompt=a blue cup\" -F \"model=flux-klein\" -F \"width=1024\" "
             "-F \"height=1024\" -F \"steps=8\" | ConvertFrom-Json\n"
             "$id = $r.job_id\n"
             "do { Start-Sleep 1; $s = Invoke-RestMethod http://127.0.0.1:7861/api/status } "

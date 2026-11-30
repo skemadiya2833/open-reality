@@ -241,10 +241,14 @@
     .msg {
       display: flex; flex-direction: column; gap: 0.35rem;
       width: 100%;
-      animation: rise 0.28s ease-out;
+      animation: rise 0.28s ease-out both;
     }
     .msg.user { align-items: flex-end; }
     .msg.assistant { align-items: flex-start; }
+    /* Polling re-appends this node; never re-run enter animation. */
+    .msg.loading {
+      animation: none;
+    }
     @keyframes rise {
       from { opacity: 0; transform: translateY(6px); }
       to { opacity: 1; transform: none; }
@@ -688,9 +692,25 @@
             <code>POST /api/generate</code> queues a job, then poll
             <code>GET /api/status</code> until <code>busy</code> is false and read
             <code>messages[].preview</code> — or download <code>/outputs/&lt;name&gt;.png</code>.
+            Pick the engine with <code>model</code> or
+            <code>POST /api/models/default</code>.
             Chats persist in SQLite. Fresh thread: <code>POST /api/new_chat</code>.
             Machine JSON: <code>GET /api/docs</code>.
           </p>
+        </article>
+        <article class="api-card">
+          <div class="method">Models</div>
+          <h2>FLUX.2 klein · Qwen Image 2.1 Turbo</h2>
+          <table>
+            <thead><tr><th>Id</th><th>Quant</th><th>Notes</th></tr></thead>
+            <tbody>
+              <tr><td><code>flux-klein</code></td><td>bf16</td><td>Default · Apache 2.0 · Low=4 / Med=8 / High=16 steps</td></tr>
+              <tr><td><code>qwen-turbo</code></td><td>int8</td><td>8-step Turbo schedule · CFG≈1 · Qwen Research (non-commercial)</td></tr>
+            </tbody>
+          </table>
+          <p>Switching default unloads the other model (16GB cannot hold both).</p>
+          <pre id="curlModels"></pre>
+          <div class="copy-row"><button type="button" class="ghost-btn" data-copy="curlModels">Copy</button></div>
         </article>
         <article class="api-card">
           <div class="method">POST /api/generate · multipart/form-data</div>
@@ -699,11 +719,12 @@
             <thead><tr><th>Field</th><th>Default</th><th>Notes</th></tr></thead>
             <tbody>
               <tr><td><code>prompt</code></td><td>required</td><td>Text prompt</td></tr>
+              <tr><td><code>model</code></td><td>sidebar default</td><td><code>flux-klein</code> or <code>qwen-turbo</code></td></tr>
               <tr><td><code>images</code></td><td>—</td><td>One or more reference PNG/JPGs</td></tr>
               <tr><td><code>image</code></td><td>—</td><td>Single reference (curl back-compat)</td></tr>
               <tr><td><code>width</code> / <code>height</code></td><td><code>1024</code></td><td>Snapped to ×16 · UI aspects below</td></tr>
-              <tr><td><code>steps</code></td><td><code>8</code></td><td>Quality Low=4 · Med=8 · High=16</td></tr>
-              <tr><td><code>guidance</code></td><td><code>1.0</code></td><td>High quality uses <code>1.5</code></td></tr>
+              <tr><td><code>steps</code></td><td><code>8</code></td><td>FLUX: Low=4 · Med=8 · High=16. Qwen Turbo uses its 8-step schedule</td></tr>
+              <tr><td><code>guidance</code></td><td><code>1.0</code></td><td>FLUX High=1.5. Qwen Turbo stays CFG≈1</td></tr>
               <tr><td><code>seed</code></td><td>random</td><td>Integer</td></tr>
               <tr><td><code>clear_context</code></td><td><code>0</code></td><td>Optional; prefer <code>/api/new_chat</code></td></tr>
             </tbody>
@@ -727,6 +748,7 @@
         <article class="api-card">
           <div class="method">Poll · clear · download</div>
           <h2>Status and outputs</h2>
+          <p><code>GET /api/status</code> also returns <code>default_model</code>, <code>active_model</code>, <code>device_mode</code>, <code>quant</code>, and VRAM.</p>
           <pre id="curlPoll"></pre>
           <div class="copy-row"><button type="button" class="ghost-btn" data-copy="curlPoll">Copy</button></div>
         </article>
@@ -1001,21 +1023,27 @@
         return;
       }
       empty.hidden = true;
+      let created = false;
       if (!loadingEl) {
         loadingEl = document.createElement("div");
-        loadingEl.className = "msg assistant";
+        loadingEl.className = "msg assistant loading";
         loadingEl.id = "loadingMsg";
         loadingEl.innerHTML =
           '<div class="bubble-wrap">' +
           '<div class="who">justimagine</div>' +
           '<div class="gen-placeholder"><div class="ring"></div><div class="cap" id="loadingCap">Generating…</div></div>' +
           "</div>";
+        created = true;
       }
       const ph = loadingEl.querySelector(".gen-placeholder");
       applyPlaceholderAspect(ph, loadingSize.w, loadingSize.h);
-      // Always sit after the latest chat messages (below the user prompt).
-      threadInner.appendChild(loadingEl);
-      thread.scrollTop = thread.scrollHeight;
+      // Only move the node if it isn't already at the end — re-appending every
+      // poll restarts CSS and feels like flicker.
+      if (threadInner.lastElementChild !== loadingEl) {
+        threadInner.appendChild(loadingEl);
+        created = true;
+      }
+      if (created) thread.scrollTop = thread.scrollHeight;
       loadingJobId = jobId;
       const cap = document.getElementById("loadingCap");
       if (cap) {
@@ -1030,7 +1058,8 @@
           if (data.eta_left) bits.push("~" + data.eta_left + " left");
           else if (data.elapsed_s) bits.push(data.elapsed_s + "s");
         }
-        cap.textContent = bits.length ? bits.join(" · ") : "Generating…";
+        const next = bits.length ? bits.join(" · ") : "Generating…";
+        if (cap.textContent !== next) cap.textContent = next;
       }
     }
 
@@ -1106,14 +1135,20 @@
     }
 
     document.getElementById("apiBase").textContent = base;
+    document.getElementById("curlModels").textContent =
+      `curl -s ${base}/api/models\n` +
+      `curl -s -X POST ${base}/api/models/default -F "model=qwen-turbo"\n` +
+      `curl -s -X POST ${base}/api/models/default -F "model=flux-klein"`;
     document.getElementById("curlFresh").textContent =
       `curl -s -X POST ${base}/api/generate \\\n` +
       `  -F "prompt=a red bicycle leaning on a brick wall" \\\n` +
+      `  -F "model=flux-klein" \\\n` +
       `  -F "width=1024" -F "height=1024" \\\n` +
       `  -F "seed=42" -F "steps=8" -F "guidance=1.0"`;
     document.getElementById("curlRef").textContent =
       `curl -s -X POST ${base}/api/generate \\\n` +
       `  -F "prompt=combine face and outfit into one portrait" \\\n` +
+      `  -F "model=qwen-turbo" \\\n` +
       `  -F "images=@D:/path/to/face.png" \\\n` +
       `  -F "images=@D:/path/to/outfit.png" \\\n` +
       `  -F "width=1024" -F "height=1024" -F "steps=8"`;
@@ -1130,6 +1165,7 @@
     document.getElementById("psWait").textContent =
       `$r = curl.exe -s -X POST ${base}/api/generate \`\n` +
       `  -F "prompt=a blue cup on marble" \`\n` +
+      `  -F "model=flux-klein" \`\n` +
       `  -F "width=1024" -F "height=1024" -F "steps=8" | ConvertFrom-Json\n` +
       `$id = $r.job_id\n` +
       `do { Start-Sleep 1; $s = Invoke-RestMethod ${base}/api/status }\n` +
@@ -1360,14 +1396,11 @@
       w = Math.max(1, Number(w) || 1024);
       h = Math.max(1, Number(h) || 1024);
       const maxEdge = 420;
-      el.style.aspectRatio = `${w} / ${h}`;
-      if (w >= h) {
-        el.style.width = "100%";
-        el.style.maxWidth = maxEdge + "px";
-      } else {
-        el.style.width = "100%";
-        el.style.maxWidth = Math.max(150, Math.round(maxEdge * (w / h))) + "px";
-      }
+      const ratio = `${w} / ${h}`;
+      const maxW = w >= h ? maxEdge + "px" : Math.max(150, Math.round(maxEdge * (w / h))) + "px";
+      if (el.style.aspectRatio !== ratio) el.style.aspectRatio = ratio;
+      if (el.style.width !== "100%") el.style.width = "100%";
+      if (el.style.maxWidth !== maxW) el.style.maxWidth = maxW;
     }
 
     function closePresetMenus() {
@@ -1698,11 +1731,12 @@
       const busy = !!data.busy;
       const status = String(data.status || "");
       const decoding = /decod/i.test(status) || (typeof data.progress_pct === "number" && data.progress_pct >= 92);
-      statusLive.textContent = busy
+      const nextLive = busy
         ? (decoding
           ? "Decoding image…"
           : (data.eta_left ? "Generating · ~" + data.eta_left + " left" : (status || "Generating…")))
         : (data.worker_ready ? (data.last_took ? "Ready · last " + data.last_took : "Ready") : "Loading model…");
+      if (statusLive.textContent !== nextLive) statusLive.textContent = nextLive;
       statusLive.classList.toggle("busy", busy);
       ensureLoadingCard(data);
     }

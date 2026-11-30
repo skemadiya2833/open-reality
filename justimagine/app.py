@@ -262,12 +262,42 @@ def _enable_fast_kernels() -> None:
         pass
 
 
-def _install_resident_offload(pipe, device: torch.device) -> None:
+def _safe_module_to(module, device: torch.device | str) -> None:
+    """Move a module without nn.Module.to() / Parameter() re-wrap.
+
+    TorchAO Int8Tensor supports ``param.to(device)``, but:
+      - ``module.to()`` → "_apply(): Couldn't swap Linear.weight"
+      - ``nn.Parameter(param.to(device))`` → cross-device storage set_() error
+
+    So we assign the moved Parameter/tensor straight into ``_parameters`` /
+    ``_buffers``. Verified: TE ↔ DiT can take turns on a 16GB card this way.
+    """
+    if module is None:
+        return
+    device = torch.device(device)
+    with torch.no_grad():
+        for mod in module.modules():
+            for key, param in list(mod._parameters.items()):
+                if param is None or param.device == device:
+                    continue
+                moved = param.to(device)
+                # Do NOT wrap again with nn.Parameter(...) — that triggers set_().
+                if not isinstance(moved, torch.nn.Parameter):
+                    moved = torch.nn.Parameter(moved, requires_grad=False)
+                mod._parameters[key] = moved
+            for key, buf in list(mod._buffers.items()):
+                if buf is None or not hasattr(buf, "device"):
+                    continue
+                if buf.device == device or buf.numel() == 0:
+                    continue
+                mod._buffers[key] = buf.to(device)
+
+
+def _install_resident_offload(pipe, device: torch.device, *, torchao_safe: bool = False) -> None:
     """Pin DiT + VAE on `device`. Shuttle the text encoder for its one forward.
 
-    The text encoder and the DiT each need ~7GB, so they take turns. The VAE is
-    ~0.16GB and stays beside the DiT. Nothing is moved per denoising step, and
-    nothing is dropped back to CPU when the pipeline returns.
+    Both FLUX (bf16) and Qwen torchao int8: TE and DiT take turns on the GPU.
+    For torchao, moves use ``_safe_module_to`` instead of ``module.to()``.
     """
     from accelerate.utils.operations import send_to_device
 
@@ -275,26 +305,50 @@ def _install_resident_offload(pipe, device: torch.device) -> None:
     text_encoder = pipe.text_encoder
     vae = pipe.vae
 
-    text_encoder.to("cpu")
-    vae.to(device)
-    transformer.to(device)
+    def move(m, d):
+        if m is None:
+            return
+        if torchao_safe:
+            _safe_module_to(m, d)
+        else:
+            m.to(d)
+
+    move(text_encoder, "cpu")
+    move(vae, device)
+    move(transformer, device)
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    free_vram()
+
+    try:
+        pipe._execution_device = torch.device(device)
+    except Exception:
+        pass
 
     original_forward = text_encoder.forward
 
     def forward(*args, **kwargs):
         print("[staged] text encoder → GPU (diffusion model stepped aside)", flush=True)
-        transformer.to("cpu")
+        move(transformer, "cpu")
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         free_vram()
-        text_encoder.to(device)
+        move(text_encoder, device)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         try:
             return original_forward(
                 *send_to_device(args, device),
                 **send_to_device(kwargs, device),
             )
         finally:
-            text_encoder.to("cpu")
+            move(text_encoder, "cpu")
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             free_vram()
-            transformer.to(device)
+            move(transformer, device)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             print("[staged] diffusion model back on GPU", flush=True)
 
     text_encoder.forward = forward
@@ -566,28 +620,36 @@ class QwenImage21Turbo:
         )
         self.quant = "int8"
 
+        # TorchAO Int8Tensor breaks nn.Module.to() / Accelerate offload (storage set_).
+        # Use parameter-wise moves and the same staged residency pattern as FLUX.
         force_full = _want_full_gpu()
         if force_full:
             status("JUSTIMAGINE_FULL=1 — placing all modules on CUDA…", 0.06)
             try:
-                self.pipe.to("cuda")
+                for comp in self.pipe.components.values():
+                    _safe_module_to(comp, "cuda")
+                self.pipe._execution_device = torch.device("cuda")
                 self.device_mode = "full"
                 print(f"[QwenTurbo] device_mode=full · {_vram_stats()}")
-            except torch.cuda.OutOfMemoryError:
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
                 free_vram()
                 force_full = False
-                print("[QwenTurbo] full OOM — falling back to staged")
+                print(f"[QwenTurbo] full failed ({exc}) — falling back to staged")
 
         if not force_full:
-            status("pinning diffusion model on GPU (stays loaded between images)…", 0.06)
-            _install_resident_offload(self.pipe, torch.device("cuda"))
+            status("pinning diffusion model on GPU (torchao-safe staged)…", 0.06)
+            _install_resident_offload(
+                self.pipe, torch.device("cuda"), torchao_safe=True
+            )
             self.device_mode = "staged"
             print(f"[QwenTurbo] device_mode=staged · {_vram_stats()}")
             print(
-                "[QwenTurbo] DiT + VAE stay on GPU. Text encoder visits only for the prompt."
+                "[QwenTurbo] DiT + VAE stay on GPU. Text encoder visits GPU "
+                "only for the prompt (torchao-safe param moves)."
             )
 
-        if _want_compile():
+        # torch.compile + torchao Int8Tensor is fragile; skip unless full GPU.
+        if _want_compile() and self.device_mode == "full":
             try:
                 status("torch.compile transformer (first run compiles, then faster)…", 0.08)
                 self.pipe.transformer = torch.compile(
@@ -644,9 +706,10 @@ class QwenImage21Turbo:
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
         # Turbo ships an 8-step sigma grid; num_inference_steps alone does not override it.
-        sample_sigmas = getattr(self.pipe, "sample_sigmas", None)
-        if sample_sigmas is None:
-            sample_sigmas = getattr(getattr(self.pipe, "config", None), "sample_sigmas", None)
+        sample_sigmas = None
+        cfg = getattr(self.pipe, "config", None)
+        if cfg is not None:
+            sample_sigmas = cfg.get("sample_sigmas", None) if hasattr(cfg, "get") else getattr(cfg, "sample_sigmas", None)
         turbo_steps = len(sample_sigmas) if sample_sigmas is not None else 8
         track_steps = max(1, int(turbo_steps))
 
