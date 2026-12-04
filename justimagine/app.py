@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import gc
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,22 @@ DEFAULT_MODEL = "flux-klein"
 
 # Reduce fragmentation when staging modules in/out of VRAM.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+
+def configure_stdio() -> None:
+    """Keep print() safe on Windows consoles that default to cp1252."""
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+configure_stdio()
 
 MODELS: dict[str, dict[str, Any]] = {
     "flux-klein": {
@@ -262,15 +279,32 @@ def _enable_fast_kernels() -> None:
         pass
 
 
+def _move_tensor(t: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Move a plain or TorchAO tensor without cross-device storage set_().
+
+    Under ``torch.inference_mode()`` (Diffusers pipelines), TorchAO's
+    ``param.to(device)`` hits ``return_and_correct_aliasing`` and raises
+    ``Attempted to set the storage of a tensor on device "cpu" to a storage
+    on different device "cuda:0"``. Reconstruct via ``_apply_fn_to_data``
+    instead — that only moves the underlying qdata/scale plain tensors.
+    """
+    if t.device == device:
+        return t
+    apply = getattr(t, "_apply_fn_to_data", None)
+    if apply is not None:
+        return apply(lambda x: x.to(device))
+    return t.to(device)
+
+
 def _safe_module_to(module, device: torch.device | str) -> None:
     """Move a module without nn.Module.to() / Parameter() re-wrap.
 
-    TorchAO Int8Tensor supports ``param.to(device)``, but:
-      - ``module.to()`` → "_apply(): Couldn't swap Linear.weight"
-      - ``nn.Parameter(param.to(device))`` → cross-device storage set_() error
+    TorchAO Int8Tensor breaks:
+      - ``module.to()`` -> "_apply(): Couldn't swap Linear.weight"
+      - ``nn.Parameter(moved)`` -> cross-device storage set_()
+      - ``param.to(device)`` under inference_mode -> same set_() error
 
-    So we assign the moved Parameter/tensor straight into ``_parameters`` /
-    ``_buffers``. Verified: TE ↔ DiT can take turns on a 16GB card this way.
+    Assign reconstructed tensors straight into ``_parameters`` / ``_buffers``.
     """
     if module is None:
         return
@@ -280,17 +314,13 @@ def _safe_module_to(module, device: torch.device | str) -> None:
             for key, param in list(mod._parameters.items()):
                 if param is None or param.device == device:
                     continue
-                moved = param.to(device)
-                # Do NOT wrap again with nn.Parameter(...) — that triggers set_().
-                if not isinstance(moved, torch.nn.Parameter):
-                    moved = torch.nn.Parameter(moved, requires_grad=False)
-                mod._parameters[key] = moved
+                mod._parameters[key] = _move_tensor(param, device)
             for key, buf in list(mod._buffers.items()):
                 if buf is None or not hasattr(buf, "device"):
                     continue
                 if buf.device == device or buf.numel() == 0:
                     continue
-                mod._buffers[key] = buf.to(device)
+                mod._buffers[key] = _move_tensor(buf, device)
 
 
 def _install_resident_offload(pipe, device: torch.device, *, torchao_safe: bool = False) -> None:
@@ -328,7 +358,7 @@ def _install_resident_offload(pipe, device: torch.device, *, torchao_safe: bool 
     original_forward = text_encoder.forward
 
     def forward(*args, **kwargs):
-        print("[staged] text encoder → GPU (diffusion model stepped aside)", flush=True)
+        print("[staged] text encoder -> GPU (diffusion model stepped aside)", flush=True)
         move(transformer, "cpu")
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -505,7 +535,7 @@ class FluxKlein:
             if isinstance(image, (list, tuple)):
                 refs = [im.convert("RGB") for im in image if im is not None]
                 if not refs:
-                    status("text → image…", 0.12)
+                    status("text -> image…", 0.12)
                 else:
                     status(f"editing with {len(refs)} reference image(s)…", 0.12)
                     kwargs["image"] = refs if len(refs) > 1 else refs[0]
@@ -513,7 +543,7 @@ class FluxKlein:
                 status("editing with reference image…", 0.12)
                 kwargs["image"] = image.convert("RGB")
         else:
-            status("text → image…", 0.12)
+            status("text -> image…", 0.12)
 
         step_t0 = time.time()
         first_step_t: float | None = None
@@ -720,7 +750,7 @@ class QwenImage21Turbo:
             "generator": generator,
             "use_kv_cache": True,
         }
-        # QwenImage21Pipeline uses true_cfg_scale (not guidance_scale). Turbo is CFG≈1.
+        # QwenImage21Pipeline uses true_cfg_scale (not guidance_scale). Turbo is CFG~=1.
         # Never enable CFG>1 here — it roughly doubles compute and feels "stuck".
         if guidance is not None and float(guidance) > 1.0:
             print(

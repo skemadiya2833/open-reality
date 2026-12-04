@@ -1,6 +1,6 @@
 """
 justimagine web UI — multi-model image chat (FLUX.2 klein + Qwen Turbo).
-Run: python webui.py → http://127.0.0.1:7861
+Run: python webui.py -> http://127.0.0.1:7861
 """
 
 from __future__ import annotations
@@ -23,6 +23,25 @@ from fastapi.staticfiles import StaticFiles
 import db as chat_db
 
 ROOT = Path(__file__).resolve().parent
+
+
+def _configure_stdio() -> None:
+    """Keep print() safe on Windows consoles that default to cp1252."""
+    import os
+    import sys
+
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_configure_stdio()
 STATIC = ROOT / "static"
 STATIC.mkdir(exist_ok=True)
 OUTPUT_DIR = ROOT / "outputs"
@@ -78,11 +97,15 @@ def _worker_main(job_q: mp.Queue, event_q: mp.Queue, boot_model: str = "flux-kle
         MODELS,
         OUTPUT_DIR as OUT,
         _stamp,
+        configure_stdio,
         create_engine,
         format_duration,
         free_vram,
         save_image,
     )
+
+    # Spawned worker is a fresh interpreter — re-apply before any print().
+    configure_stdio()
 
     def emit(**payload) -> None:
         try:
@@ -1093,7 +1116,7 @@ async def api_docs():
                 "qwen-turbo": {
                     "low": {"steps": 8, "guidance": 1.0, "note": "Turbo 8-step schedule"},
                     "medium": {"steps": 8, "guidance": 1.0, "note": "Turbo 8-step schedule"},
-                    "high": {"steps": 8, "guidance": 1.0, "note": "Turbo 8-step schedule · CFG≈1"},
+                    "high": {"steps": 8, "guidance": 1.0, "note": "Turbo 8-step schedule · CFG~=1"},
                 },
             },
         },
@@ -1137,7 +1160,7 @@ async def api_docs():
                     "height": "int, default 1024",
                     "seed": "int, optional",
                     "steps": "int 1–50 · FLUX Low=4 Med=8 High=16 · Qwen Turbo uses 8-step schedule",
-                    "guidance": "float · FLUX Low/Med=1.0 High=1.5 · Qwen Turbo stays CFG≈1",
+                    "guidance": "float · FLUX Low/Med=1.0 High=1.5 · Qwen Turbo stays CFG~=1",
                 },
                 "response": {
                     "ok": True,

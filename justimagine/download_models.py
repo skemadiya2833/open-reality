@@ -21,6 +21,21 @@ from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
 ROOT = Path(__file__).resolve().parent
 
+
+def _configure_stdio() -> None:
+    """Avoid Windows cp1252 UnicodeEncodeError on print()."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_configure_stdio()
+
 MODELS = {
     "flux-klein": {
         "repo_id": "black-forest-labs/FLUX.2-klein-4B",
@@ -133,7 +148,7 @@ def _curl_download(url: str, dest: Path) -> None:
         str(dest),
         url,
     ]
-    print(f"  curl → {dest.name}", flush=True)
+    print(f"  curl -> {dest.name}", flush=True)
     subprocess.run(cmd, check=True)
 
 
